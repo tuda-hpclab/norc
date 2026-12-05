@@ -9,8 +9,10 @@ import os
 import sys
 import numpy as np
 from copy import copy
+from enum import Enum
 
 from pycubexr import CubexParser
+import msgpack
 from tqdm import tqdm
 from norc.helpers.util import (
     dir_info,
@@ -42,7 +44,7 @@ def measurement_pickle_names(info: dir_info):
     ]
 
 
-def analyze(tree: ExperimentTree, output_dir, info: dir_info):
+def read_cpu(tree: ExperimentTree, info: dir_info):
     counter_data = {}
     callpath_names = {}
     callpath_id_mapping = {}
@@ -137,7 +139,71 @@ def analyze(tree: ExperimentTree, output_dir, info: dir_info):
         except:
             warn(f"Skipping {exdir}")
             continue
+    return counter_data, callpath_names
 
+def read_gpu(tree: ExperimentTree, info: dir_info):
+    # Node types as exported by Extra-Prof
+    class CallTreeNodeType(Enum):
+        NONE = 0
+        KERNEL_LAUNCH = 1
+        KERNEL = 2
+        MEMCPY = 3
+        MEMSET = 4
+        SYNCHRONIZE = 5
+        OVERHEAD = 6
+        OVERLAP = 7
+        MEMMGMT = 8
+
+    experiment_dirs = []
+    for d in info.dirs:
+        experiment_dirs += [path for _, path, _ in filter(flt_isdir, tree.scandir(d))]
+
+    metric_names = []
+
+    def parse_tree(node, data, callpath="", parent_duration=0, parent_visits=0):
+        name, children, raw_type, _, duration, visits, _ = node[0:7]
+
+        if(CallTreeNodeType(raw_type) == CallTreeNodeType.KERNEL):
+            if len(node) > 7:
+                for midx, mname in enumerate(metric_names):
+                    mdata = data[mname]
+                    if callpath not in mdata:
+                        mdata[callpath] = []
+                    mdata[callpath].append(node[7][midx])
+                    
+                if callpath not in data["visits"]:
+                    data["visits"][callpath] = []
+                data["visits"][callpath].append(parent_visits)
+
+            else:
+                warn(f"Skipping call path {callpath}: No GPU metrics recorded.")
+        elif name:
+            callpath += "->" + name
+
+        for child in children:
+            parse_tree(child, data, callpath, duration, visits)
+
+    data = {}
+    for exdir in experiment_dirs:
+        path = os.path.join(exdir, "profile.extra-prof.msgpack")
+        if not tree.exists(path):
+            continue
+
+        data["visits"] = {}
+        with tree.msgpack_source(path) as file:
+            pdata = next(iter(msgpack.Unpacker(file, raw=False)))
+            magic, version, calltree, metric_names = pdata[0:4]
+            if magic != "EXTRA PROF":
+                warn(f"File {path} is not a valid Extra-Prof file.")
+                continue
+            for metric in metric_names:
+                if metric not in data:
+                    data[metric] = {}
+            parse_tree(calltree, data)
+
+    return data, None
+
+def analyze(tree: ExperimentTree, info: dir_info, output_dir, counter_data, callpath_names=None):
     for metric, callpaths in counter_data.items():
         # Visits are stored in each file but no calculations on them are necessary.
         if metric == "visits":
@@ -148,7 +214,7 @@ def analyze(tree: ExperimentTree, output_dir, info: dir_info):
         total_mean = 0
         for cnode_idx, values in callpaths.items():
 
-            cpd = callpath_data(callpath_names[cnode_idx])
+            cpd = callpath_data(cnode_idx if callpath_names is None else callpath_names[cnode_idx])
             # Threads whose value was flagged as a measurement artifact are NaN
             # (see ARTIFACT_THRESHOLD above); nanmean excludes them from the mean
             # for that thread rather than discarding the whole callpath/run.
@@ -189,6 +255,8 @@ def analyze(tree: ExperimentTree, output_dir, info: dir_info):
             f"{info.benchmark}.{info.params}.{info.noise_pattern}.{info.system}.{info.res_cfg}.{metric}.pickle"
         )
         write_measurement(tree, os.path.join(output_dir, pickle_name), callpaths_only)
+
+
 
 
 def analyze_experiment(experiment_root, progress_callback=None, resume=False):
@@ -232,6 +300,8 @@ def analyze_experiment(experiment_root, progress_callback=None, resume=False):
                     else:
                         measurements[key].dirs += meas_allnoise.dirs
 
+            read_fns = {"CPU": read_cpu, "GPU": read_gpu}
+
             # Analyse and store each measurement
             # NOTE: Parallelizing this doesn't seem to help since most time is spent doing file IO.
             values = list(measurements.values())
@@ -251,7 +321,9 @@ def analyze_experiment(experiment_root, progress_callback=None, resume=False):
                     progress_callback(done, len(values))
             else:
                 for meas in tqdm(values):
-                    analyze(tree, output_dir, meas)
+                    #analyze(tree, output_dir, meas)
+                    data, names = read_fns[meas.device_type](tree, meas)
+                    analyze(tree, meas, output_dir, data, names)
         except BaseException:
             if not resume:
                 # A partial .deviations directory would be indistinguishable from a

@@ -56,6 +56,7 @@ class measurement_info:
         self.system = "NONE"
         self.noise_pattern = "NO_NOISE"
         self.counter = "NONE"
+        self.device_type = "CPU"
 
         self.counter_index = 0
         self.file_paths = []
@@ -203,6 +204,14 @@ class ExperimentTree:
         """Yields whatever CubexParser should be constructed with for `path`: a real
         filesystem path where one exists (letting tarfile open it by name, exactly as
         before this abstraction existed), or a readable stream otherwise (zip archives).
+        """
+        with self.open_binary(path) as f:
+            yield f
+
+    @contextlib.contextmanager
+    def msgpack_source(self, path):
+        """Yields whatever msgpack.Unpacker should be constructed with for `path`.
+        This should always be a readable stream.
         """
         with self.open_binary(path) as f:
             yield f
@@ -483,6 +492,7 @@ def iterate_measurements(tree: ExperimentTree, root):
                 inf.n_nodes, inf.n_processes, inf.n_threads = list(map(int, (re.findall(r"\d+", res_cfg_name))))
                 for counter_name, counter_path, _ in filter(flt, tree.scandir(res_cfg_path)):
                     inf.counters = counter_name
+                    inf.device_type = "GPU" if counter_name.startswith("gpu-") else "CPU"
                     for meas_name, meas_path, _ in filter(flt, tree.scandir(counter_path)):
                         parts = meas_name.split(".")
                         inf.noise_pattern = parts[0]
